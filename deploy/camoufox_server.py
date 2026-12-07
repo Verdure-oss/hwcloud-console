@@ -237,6 +237,168 @@ class Session:
             pass
 
 
+    async def start_assist(self):
+        """半自动模式：自动填账号密码 + 点登录，然后停下等你过验证码。
+
+        ASSIST_MODE_V1（2026-12-07）
+
+        三种模式对比：
+          start()        全自动：填表→点登录→自己过滑块/等短信→CAS 换票
+                         需要打码服务，且用户想手动时会被打断
+          start_manual() 纯手动：只开页，账号密码都要自己输
+          start_assist() 半自动：填表 + 点登录由脚本做，验证码交给用户
+
+        流程：打开登录页 → 切密码登录 → 填手机号+密码 → 点登录
+              → 轮询等验证框出现 → **立即返回**，把浏览器交给用户
+        """
+        from camoufox.async_api import AsyncCamoufox
+
+        profile_dir = str(self.dir / "browser_profile")
+        self.cm = AsyncCamoufox(headless=False, os="windows", locale="zh-CN",
+                                humanize=True, geoip=False,
+                                persistent_context=True,
+                                user_data_dir=profile_dir)
+        self.browser = await self.cm.__aenter__()
+        self.page = await self.browser.new_page()
+        self.page.set_default_timeout(60000)
+
+        async def on_resp(resp):
+            u = resp.url.lower()
+            if "getsdkbaseinfo" in u:
+                try:
+                    obj = json.loads(await resp.text())
+                    for k in ("pageToken", "pageTokenKey", "state"):
+                        if obj.get(k):
+                            self.sdk_info[k] = obj[k]
+                except Exception:
+                    pass
+            if any(k in u for k in ("smscode", "sendsms", "sendcode", "verifycode")):
+                log(f"[{self.phone}] 抓到短信请求 {resp.url[:80]}")
+
+        self.page.on("response", on_resp)
+
+        await self.page.goto(LOGIN_URL, wait_until="domcontentloaded",
+                             timeout=120000)
+        await self.page.wait_for_timeout(2000)
+
+        for sel in ['text=密码登录', 'a:has-text("密码登录")',
+                    'text=Password login', 'text=Password Login']:
+            try:
+                await self.page.click(sel, timeout=4000)
+                log(f"[{self.phone}] 半自动：已切到密码登录")
+                break
+            except Exception:
+                continue
+        await self.page.wait_for_timeout(1200)
+
+        filled_user = False
+        for sel in ['input[name="userAccount"]', 'input[placeholder*="手机号"]',
+                    'input[placeholder*="账号"]', 'input[placeholder*="Phone"]']:
+            try:
+                await self.page.fill(sel, self.phone, timeout=8000)
+                filled_user = True
+                log(f"[{self.phone}] 半自动：已填入账号")
+                break
+            except Exception:
+                continue
+
+        filled_pwd = False
+        for sel in ['input.hwid-input-pwd', 'input[type="password"]',
+                    'input[placeholder*="密码"]', 'input[placeholder*="Password"]']:
+            try:
+                await self.page.fill(sel, self.password, timeout=8000)
+                filled_pwd = True
+                log(f"[{self.phone}] 半自动：已填入密码")
+                break
+            except Exception:
+                continue
+
+        if not (filled_user and filled_pwd):
+            log(f"[{self.phone}] 半自动：自动填表失败"
+                f"（账号={filled_user} 密码={filled_pwd}），请在 VNC 里手动填")
+
+        clicked = await self._click_by_text("登录")
+        if not clicked:
+            try:
+                await self.page.evaluate("""() => {
+                    const cands = [];
+                    document.querySelectorAll('button, a, div, span').forEach(el => {
+                        const t = (el.innerText || '').trim();
+                        if (t === '登录' || t === 'LOG IN' || t === 'Log In') {
+                            const r = el.getBoundingClientRect();
+                            if (r.width > 30 && r.height > 15) cands.push(el);
+                        }
+                    });
+                    if (cands.length) cands[0].click();
+                }""")
+                clicked = True
+            except Exception:
+                pass
+        log(f"[{self.phone}] 半自动：已点登录（clicked={clicked}）")
+
+        # 等验证框出现就返回，把控制权交给用户（不自己过滑块/点获取验证码）
+        kind = "none"
+        for i in range(30):
+            await self.page.wait_for_timeout(1000)
+            try:
+                kind = await self._detect()
+            except Exception:
+                kind = "none"
+            if kind in ("slider", "sms"):
+                log(f"[{self.phone}] 半自动：第 {i+1}s 检测到 {kind} 验证，"
+                    f"请到 VNC 完成")
+                break
+            if "developer.huaweicloud.com" in self.page.url and "authui" not in self.page.url:
+                log(f"[{self.phone}] 半自动：免验证直接登录成功")
+                break
+
+        self.verified_free = (kind == "none")
+        self.stage = "assist"
+        log(f"[{self.phone}] 半自动：等待用户在 VNC 完成验证（当前 {kind}）")
+        return "assist"
+
+    async def wait_assist_done(self, max_seconds=1500):
+        """半自动模式：等用户在 VNC 过完验证码并登录成功。"""
+        deadline = time.time() + max_seconds
+        last_url = ""
+        while time.time() < deadline:
+            try:
+                if self.page.is_closed():
+                    return {"ok": False, "stage": "closed",
+                            "error": "浏览器窗口被关闭"}
+            except Exception:
+                return {"ok": False, "stage": "closed", "error": "浏览器已关闭"}
+
+            try:
+                st = await self.page.evaluate("""() => {
+                    const body = document.body ? document.body.innerText : '';
+                    const hasLoginBtn = /登录\/注册|立即登录/.test(body);
+                    const hasPoints = /积分/.test(body) && !hasLoginBtn;
+                    const hasVerify = /请完成安全验证|需要验证您的身份|输入验证码/.test(body);
+                    return {hasLoginBtn, hasPoints, hasVerify, url: location.href};
+                }""")
+            except Exception:
+                st = None
+
+            if st:
+                url = st.get("url", "")
+                if url != last_url:
+                    log(f"[{self.phone}] 半自动：页面 {url[:80]}")
+                    last_url = url
+                if st.get("hasPoints") and not st.get("hasLoginBtn"):
+                    log(f"[{self.phone}] 半自动：检测到已登录")
+                    return {"ok": True, "stage": "manual_done", "state": st}
+                if ("authui" not in url
+                        and not st.get("hasVerify")
+                        and "huaweicloud.com" in url):
+                    log(f"[{self.phone}] 半自动：已离开登录页，判定登录成功")
+                    return {"ok": True, "stage": "manual_done", "state": st}
+
+            await asyncio.sleep(3)
+
+        return {"ok": False, "stage": "timeout",
+                "error": f"等待半自动登录超时（{max_seconds}s），可能验证码没完成"}
+
     async def start_manual(self):
         """手动模式：只打开登录页，之后完全由用户在 VNC 里操作。
 
@@ -1552,6 +1714,117 @@ async def do_login_manual(phone, password=""):
                 pass
 
 
+
+async def do_login_assist(phone, password):
+    """半自动登录：自动填表点登录，验证码交用户在 VNC 完成。
+
+    收尾逻辑（信任设备/CAS 换票/落盘）与 do_login_manual 完全一致，
+    区别只在打开页面后做什么。
+    """
+    try:
+        await asyncio.wait_for(LOCK.acquire(), timeout=8)
+    except asyncio.TimeoutError:
+        return {"ok": False, "stage": "busy",
+                "error": "上一个登录还在进行，请点「重置会话」后重试"}
+
+    s = None
+    try:
+        s = SESSIONS.get(phone)
+        if s is not None:
+            await drop_session(phone)
+            s = None
+
+        s = Session(phone, password)
+        SESSIONS[phone] = s
+        log(f"[{phone}] 新建会话（半自动模式）")
+
+        try:
+            await asyncio.wait_for(s.start_assist(), timeout=200)
+        except Exception as e:
+            log(f"[{phone}] 半自动模式启动失败: {e}")
+            await drop_session(phone)
+            return {"ok": False, "stage": "start_failed", "error": str(e)[:300]}
+
+        res = await s.wait_assist_done(max_seconds=1500)
+        if not res.get("ok"):
+            log(f"[{phone}] 半自动模式未完成: {res.get('error')}")
+            await drop_session(phone)
+            return res
+
+
+        # ---- 信任设备（MANUAL_TRUST_PATCH_V3）----
+        # 手动模式不会走 submit_sms 那条路径，所以必须在这里补上
+        # updateTrustBrowser —— 否则每次登录都要重新过验证码。
+        # 必须在 finish() 之前调用：finish 会导航到别的域，
+        # 届时 id1.cloud.huawei.com 的会话上下文就不好用了。
+        try:
+            log(f"[{phone}] 半自动模式：尝试标记设备为可信…")
+            self_trusted = await s.trust_device()
+            s.trusted = bool(self_trusted)
+            log(f"[{phone}] 信任设备结果: {s.trusted}")
+        except Exception as _te:
+            log(f"[{phone}] 信任设备失败: {_te}")
+        # ---- 信任设备结束 ----
+
+        # 用户已登录，走原有收尾逻辑保存 cookies
+        try:
+            fin = await asyncio.wait_for(s.finish(), timeout=180)
+        except asyncio.TimeoutError:
+            await drop_session(phone)
+            return {"ok": False, "stage": "timeout",
+                    "error": "收尾超时，已清理会话"}
+
+        # ---- 落盘（MANUAL_SAVE_PATCH_V2）----
+        try:
+            import pathlib as _pl
+            _state = _pl.Path("/opt/hwcloud-demo/accounts") / phone / "state"
+            _state.mkdir(parents=True, exist_ok=True)
+            _cookies = fin.get("cookies") or []
+            _out = []
+            for _c in _cookies:
+                _exp = _c.get("expires")
+                try:
+                    _exp = int(float(_exp))
+                    if _exp < 0:
+                        _exp = 0
+                except Exception:
+                    _exp = 0
+                _out.append({
+                    "name": _c.get("name", ""),
+                    "value": _c.get("value", ""),
+                    "domain": _c.get("domain", ""),
+                    "path": _c.get("path") or "/",
+                    "expires": _exp,
+                    "httpOnly": bool(_c.get("httpOnly")),
+                    "secure": bool(_c.get("secure")),
+                })
+            _tmp = _state / "cookies.json.tmp"
+            with io.open(_tmp, "w", encoding="utf-8") as _f:
+                json.dump(_out, _f, ensure_ascii=False, indent=2)
+            os.replace(_tmp, _state / "cookies.json")
+            _meta = fin.get("meta") or {}
+            _mtmp = _state / "meta.json.tmp"
+            with io.open(_mtmp, "w", encoding="utf-8") as _f:
+                json.dump(_meta, _f, ensure_ascii=False, indent=2)
+            os.replace(_mtmp, _state / "meta.json")
+            log(f"[{phone}] 已写入 {len(_out)} 个 cookie 到 {_state}")
+            fin["saved_to"] = str(_state / "cookies.json")
+            fin["trusted"] = bool(getattr(s, "trusted", False))
+        except Exception as _e:
+            log(f"[{phone}] 写盘失败: {_e}")
+            fin["save_error"] = str(_e)
+        # ---- 落盘结束 ----
+
+        await drop_session(phone)
+        return fin
+    finally:
+        if LOCK.locked():
+            try:
+                LOCK.release()
+            except Exception:
+                pass
+
+
 async def do_login(phone, password, sms_code):
     # LOCK 必须带超时获取。早先是 `async with LOCK` 无限等：
     # 上一个登录卡死时，后续所有请求会在 LOCK 上排队挂到 HTTP 超时，
@@ -1753,6 +2026,22 @@ class Handler(BaseHTTPRequestHandler):
 
             asyncio.run_coroutine_threadsafe(_reset_all(), LOOP)
             self._json(200, {"ok": True, "cleared": n})
+            return
+
+        if p == "/assist":
+            if not phone:
+                self._json(400, {"ok": False, "error": "phone required"})
+                return
+            if not password:
+                self._json(400, {"ok": False, "error": "password required"})
+                return
+            try:
+                res = asyncio.run_coroutine_threadsafe(
+                    do_login_assist(phone, password), LOOP).result(timeout=1900)
+                self._json(200, res)
+            except Exception as e:
+                log(f"[{phone}] 半自动异常 {e}")
+                self._json(500, {"ok": False, "error": str(e)[:300]})
             return
 
         if p == "/manual":
