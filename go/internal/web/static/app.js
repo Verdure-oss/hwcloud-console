@@ -712,10 +712,13 @@ async function startSemiLogin(id){
 //   2. 不阻塞 UI，用 fetch 但提示「等待中」
 async function startManualLogin(id){
   const ok = confirm(
-    '手动登录会打开一个空的华为云登录页，之后完全由你在 VNC 里操作：\n' +
-    '  输入账号密码 → 点登录 → 拖滑块 / 填短信验证码\n\n' +
-    '脚本不会自动填表，也不会和你抢操作。\n' +
-    '最长等待 30 分钟。\n\n' +
+
+    '登录会这样进行：\n' +
+    '  1. 脚本自动打开登录页、切到「密码登录」、填好手机号和密码、点「登录」\n' +
+    '  2. 遇到滑块或短信验证时**停下**，等你在 VNC 里完成\n' +
+    '  3. 你验证通过后，脚本自动保存会话\n\n' +
+    '你只需要处理验证码，不用再输账号密码。\n' +
+    '最长等待 25 分钟。\n\n' +
     '现在开始吗？'
   );
   if(!ok) return;
@@ -725,7 +728,7 @@ async function startManualLogin(id){
   $('loginPhone').value = (accounts.find(x => x.id === id) || {}).phone || id;
   $('loginVncRow').style.display = '';
   $('cscBlock').style.display = '';
-  $('cscHint').textContent = '正在打开登录页…（约 15 秒，之后请到右上方「在浏览器中打开画面」操作）';
+  $('cscHint').textContent = '正在打开登录页并自动填表…（约 20 秒）之后请到「画面」处完成验证码';
 
   try{
     const r = await api('/api/accounts/manual-login', {

@@ -936,13 +936,21 @@ type loginReq struct {
 	Action   string `json:"action"`
 }
 
-// handleAccountManualLogin 纯手动登录：服务端只打开登录页，之后全交用户在 VNC 操作。
+// handleAccountManualLogin 手动登录：脚本自动填账号密码并点登录，
+// 验证码（滑块/短信）交给用户在 VNC 里完成。
 //
-// 为什么需要它（2026-11-19 起）：
-//   自动账密登录（handleAccountLogin 的 login 分支）会自己填账号密码、
-//   点登录，第 3 秒就判定验证类型然后自顾自往下走（点「获取验证码」、
-//   CAS 换票）。用户在 VNC 里拖滑块时，脚本早跳到别的页面，
-//   两边抢同一个浏览器，必然失败。手动模式什么都不做，只把页面打开。
+// ASSIST_SWITCH_V1（2026-12-07）
+//
+// 演进过程：
+//   最初是「全自动」—— 脚本填表、点登录、自己过滑块/等技术短信、CAS 换票。
+//   实测不可行：滑块需要打码服务（未配置），且脚本判定验证类型后会自顾自
+//   往下走，用户想手动处理时两边抢同一个浏览器，必然失败。
+//   于是退回「纯手动」—— 只打开登录页，账号密码都由用户输。
+//   但这样每次重登都要重敲手机号和密码，体验差。
+//
+// 现在改为「半自动」：脚本负责机械的部分（切密码登录、填手机号+密码、
+// 点登录），用户负责只有人能做的部分（拖滑块 / 填短信验证码）。
+// 服务端对应 camoufox_server.py 的 start_assist() / wait_assist_done()。
 //
 // 这是同步长请求（服务端最长等约 30 分钟）。前端点完应立刻展示 VNC 入口
 // 并提示「等待中」。Nginx 侧已把 proxy_read_timeout 放宽到 2100s。
@@ -966,6 +974,13 @@ func (s *Server) handleAccountManualLogin(w http.ResponseWriter, r *http.Request
 	if phone == "" || strings.Contains(phone, "*") {
 		phone = acc.Phone
 	}
+	// 半自动模式需要密码来自动填表
+	if strings.TrimSpace(acc.Password) == "" {
+		writeJSON(w, map[string]any{
+			"error": "该账号没有保存密码，无法自动填表。请先用「添加账号」录入密码",
+		})
+		return
+	}
 
 	// 串行化：同一时刻只允许一个登录流程，避免开两个浏览器互相干扰
 	s.loginMu.Lock()
@@ -973,7 +988,8 @@ func (s *Server) handleAccountManualLogin(w http.ResponseWriter, r *http.Request
 
 	svcLog("[manual] %s 打开手动登录页（请到 /vnc/ 操作）", req.ID)
 	start := time.Now()
-	res, err := task.CamoufoxLoginManual(phone)
+	// 半自动：自动填表 + 点登录，遇到验证码就停下等用户
+	res, err := task.CamoufoxLoginSemi(phone, acc.Password)
 	elapsed := time.Since(start).Round(time.Second)
 
 	if err != nil && (res == nil || res.Stage == "") {

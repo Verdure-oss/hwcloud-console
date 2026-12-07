@@ -156,7 +156,15 @@ func CamoufoxLoginManual(phone string) (*CamoufoxResult, error) {
 // 用户可能正走开去拿手机等短信。
 func CamoufoxLoginSemi(phone, password string) (*CamoufoxResult, error) {
 	payload := map[string]any{"phone": phone, "password": password}
-	return camoufoxPost("/semi", payload, 1900*time.Second)
+	// ASSIST_ENDPOINT_FIX（2026-12-07）
+	// 原来打的是 /semi，但 camoufox_server.py 里从没实现过这个端点
+	// （合并上游时丢的），调用必然 404。
+	// 现改为 /assist —— 服务端的 start_assist() 会：
+	//   1. 自动切到「密码登录」并填入手机号 + 密码
+	//   2. 自动点「登录」
+	//   3. 检测到滑块/短信验证后**立即停下**，把浏览器交给用户在 VNC 操作
+	//   4. wait_assist_done() 轮询到登录成功后，信任设备 + CAS 换票 + 落盘
+	return camoufoxPost("/assist", payload, 1900*time.Second)
 }
 
 // CamoufoxLogout 让服务端丢弃该账号的会话并关闭浏览器。
